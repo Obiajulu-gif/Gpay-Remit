@@ -190,6 +190,36 @@ var (
 	)
 )
 
+// Background worker metrics (#528). Labels are the worker name, a small fixed set.
+var (
+	WorkerRunsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "gpay_remit",
+			Name:      "worker_runs_total",
+			Help:      "Completed background worker cycles, by worker.",
+		},
+		[]string{"worker"},
+	)
+
+	WorkerErrorsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "gpay_remit",
+			Name:      "worker_errors_total",
+			Help:      "Background worker cycles that returned an error, by worker.",
+		},
+		[]string{"worker"},
+	)
+
+	WorkerLastRunTimestamp = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "worker_last_run_timestamp",
+			Help:      "Unix time of the last completed cycle, by worker.",
+		},
+		[]string{"worker"},
+	)
+)
+
 func init() {
 	prometheus.MustRegister(
 		HTTPRequestsTotal,
@@ -211,6 +241,9 @@ func init() {
 		WebhookDeliveriesTotal,
 		ContractStorageEntries,
 		ContractStorageThresholdExceeded,
+		WorkerRunsTotal,
+		WorkerErrorsTotal,
+		WorkerLastRunTimestamp,
 	)
 }
 

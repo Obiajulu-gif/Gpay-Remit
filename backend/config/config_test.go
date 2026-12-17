@@ -121,6 +121,7 @@ func validTestConfig() *Config {
 		DBConnMaxLifetime: 60 * 60 * 1000000000,
 		EmailEnabled:      false,
 		RedisDB:           0,
+		MaxBatchSize:      100,
 
 		CORSAllowedOrigins: []string{"http://localhost:3000"},
 		CORSAllowedMethods: []string{"GET", "POST", "OPTIONS"},

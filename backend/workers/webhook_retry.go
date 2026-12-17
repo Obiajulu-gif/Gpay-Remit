@@ -19,6 +19,7 @@ const webhookRetryInterval = 1 * time.Minute
 // deliveries so they are not stuck forever after a transient failure.
 func StartWebhookRetryWorker(ctx context.Context, wg *sync.WaitGroup, db *gorm.DB) {
 	deliveryService := services.NewWebhookDeliveryService(db)
+	Register("webhook_retry", webhookRetryInterval)
 
 	wg.Add(1)
 	go func() {
@@ -34,20 +35,21 @@ func StartWebhookRetryWorker(ctx context.Context, wg *sync.WaitGroup, db *gorm.D
 				logger.Log.Info("Webhook retry worker stopped")
 				return
 			case <-ticker.C:
-				runWebhookRetryCycle(deliveryService)
+				RecordRun("webhook_retry", runWebhookRetryCycle(deliveryService))
 			}
 		}
 	}()
 }
 
-func runWebhookRetryCycle(deliveryService *services.WebhookDeliveryService) {
+func runWebhookRetryCycle(deliveryService *services.WebhookDeliveryService) error {
 	if err := deliveryService.RetryFailedDeliveries(); err != nil {
 		logger.Log.WithField("error", err).Error("Webhook retry cycle failed")
-		return
+		return err
 	}
 
 	successCount, failureCount := services.WebhookDeliveryMetrics()
 	logger.Log.WithField("cumulative_success", successCount).
 		WithField("cumulative_failure", failureCount).
 		Info("Webhook retry cycle completed")
+	return nil
 }

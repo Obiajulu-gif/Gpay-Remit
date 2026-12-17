@@ -19,6 +19,8 @@ const dataRetentionPeriod = 7 * 365 * 24 * time.Hour
 // here — financial records retention requirements differ from audit-log
 // retention and need their own reviewed policy rather than reusing this one.
 func StartDataRetentionWorker(ctx context.Context, wg *sync.WaitGroup, db *gorm.DB) {
+	Register("data_retention", 24*time.Hour)
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -35,6 +37,7 @@ func StartDataRetentionWorker(ctx context.Context, wg *sync.WaitGroup, db *gorm.
 			case <-ticker.C:
 				cutoff := time.Now().Add(-dataRetentionPeriod)
 				result := db.Unscoped().Where("created_at < ?", cutoff).Delete(&models.AuditLog{})
+				RecordRun("data_retention", result.Error)
 				if result.Error != nil {
 					logger.Log.WithField("error", result.Error).Error("Data retention purge failed")
 				} else if result.RowsAffected > 0 {

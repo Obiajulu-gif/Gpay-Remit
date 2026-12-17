@@ -11,6 +11,8 @@ import (
 )
 
 func StartPaymentRequestExpiryWorker(ctx context.Context, wg *sync.WaitGroup, db *gorm.DB) {
+	Register("payment_request_expiry", 1*time.Hour)
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -26,6 +28,7 @@ func StartPaymentRequestExpiryWorker(ctx context.Context, wg *sync.WaitGroup, db
 				return
 			case <-ticker.C:
 				count, err := models.ExpireStalePaymentRequests(db)
+				RecordRun("payment_request_expiry", err)
 				if err != nil {
 					logger.Log.WithField("error", err).Error("Failed to expire stale payment requests")
 				} else if count > 0 {

@@ -538,8 +538,33 @@ func (c *Config) Validate() error {
 	}
 
 	// 9. Redis Configuration
-	if c.RedisDB < 0 {
-		errs = append(errs, "REDIS_DB must be non-negative")
+	if c.RedisDB < 0 || c.RedisDB > 15 {
+		errs = append(errs, fmt.Sprintf("REDIS_DB must be between 0 and 15 (got %d)", c.RedisDB))
+	}
+
+	// 9b. Batch, 2FA step-up, exchange-rate cache and recurring worker settings
+	if c.MaxBatchSize <= 0 {
+		errs = append(errs, fmt.Sprintf("MAX_BATCH_SIZE must be greater than 0 (got %d)", c.MaxBatchSize))
+	}
+	if c.Requires2FAThreshold < 0 {
+		errs = append(errs, "REQUIRES_2FA_THRESHOLD must be non-negative")
+	}
+	if c.ExchangeRateCacheTTL < 0 {
+		errs = append(errs, "EXCHANGE_RATE_CACHE_TTL must be non-negative")
+	}
+	if c.RecurringWorkerEnabled {
+		if c.RecurringWorkerInterval <= 0 {
+			errs = append(errs, "RECURRING_WORKER_INTERVAL must be positive when RECURRING_WORKER_ENABLED=true")
+		}
+		if c.RecurringWorkerBatchSize <= 0 {
+			errs = append(errs, "RECURRING_WORKER_BATCH_SIZE must be greater than 0 when RECURRING_WORKER_ENABLED=true")
+		}
+		if c.RecurringWorkerTimeout <= 0 {
+			errs = append(errs, "RECURRING_WORKER_TIMEOUT must be positive when RECURRING_WORKER_ENABLED=true")
+		}
+		if c.RecurringMaxFailures <= 0 {
+			errs = append(errs, "RECURRING_MAX_FAILURES must be greater than 0 when RECURRING_WORKER_ENABLED=true")
+		}
 	}
 
 	// 10. CORS Configuration

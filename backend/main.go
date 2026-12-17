@@ -15,6 +15,7 @@ import (
 	apperrors "github.com/Gpay-Remit/gpay-remit/errors"
 	"github.com/Gpay-Remit/gpay-remit/graphql"
 	"github.com/Gpay-Remit/gpay-remit/handlers"
+	"github.com/Gpay-Remit/gpay-remit/lifecycle"
 	"github.com/Gpay-Remit/gpay-remit/logger"
 	"github.com/Gpay-Remit/gpay-remit/metrics"
 	"github.com/Gpay-Remit/gpay-remit/middleware"
@@ -88,6 +89,8 @@ func main() {
 	}
 
 	router := gin.New()
+	// Counts in-flight requests first so the count covers the whole request (#526).
+	router.Use(lifecycle.Middleware())
 	router.Use(middleware.ErrorHandler())
 	router.Use(cors.New(cfg.CORSConfig()))
 	router.Use(middleware.PrometheusMetrics())
@@ -118,6 +121,7 @@ func main() {
 	workers.StartMonitor(baseCtx, &wg)
 	workers.StartWebhookRetryWorker(baseCtx, &wg, db)
 	workers.StartPaymentRequestExpiryWorker(baseCtx, &wg, db)
+	workers.StartDataRetentionWorker(baseCtx, &wg, db)
 	workers.StartExportSchedulerWorker(baseCtx, &wg, db, cfg)
 	if cfg.RecurringWorkerEnabled {
 		workers.StartRecurringPaymentWorker(baseCtx, &wg, db, cfg)
@@ -137,6 +141,7 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		shuttingDown.Store(true)
+		lifecycle.BeginShutdown()
 		logger.Log.WithField("signal", sig.String()).Info("Shutdown signal received")
 	case err := <-errCh:
 		logger.Log.WithField("error", err).Fatal("Server failed unexpectedly")
@@ -145,15 +150,17 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// Drain HTTP first so in-flight requests (for example a remittance mid-transfer)
+	// finish before the background workers are told to stop (#526).
+	logger.Log.WithField("in_flight_requests", lifecycle.InFlight()).Info("Shutting down HTTP server...")
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Log.WithField("error", err).WithField("in_flight_requests", lifecycle.InFlight()).Error("HTTP server shutdown error")
+	} else {
+		logger.Log.Info("HTTP server drained")
+	}
+
 	logger.Log.Info("Stopping background workers...")
 	cancelWorkers()
-
-	logger.Log.Info("Shutting down HTTP server...")
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		logger.Log.WithField("error", err).Error("HTTP server shutdown error")
-	} else {
-		logger.Log.Info("HTTP server stopped accepting new requests")
-	}
 
 	done := make(chan struct{})
 	go func() {
@@ -199,6 +206,8 @@ func registerRoutes(router *gin.Engine, db, readDB *gorm.DB, cfg *config.Config)
 	router.GET("/health", healthHandler.Health)
 	router.GET("/health/ready", healthHandler.Ready)
 	router.GET("/health/live", healthHandler.Live)
+	// Stalled or missing background workers return 503 (#528).
+	router.GET("/health/workers", workers.HealthHandler(time.Now))
 
 	router.GET("/api/docs", handlers.DocsUI)
 	router.GET("/api/docs/openapi.yaml", handlers.DocsSpec)

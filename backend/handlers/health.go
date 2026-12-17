@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/Gpay-Remit/gpay-remit/config"
+	"github.com/Gpay-Remit/gpay-remit/lifecycle"
 	"github.com/Gpay-Remit/gpay-remit/metrics"
 	"gorm.io/gorm"
 )
@@ -82,6 +83,10 @@ func (h *HealthHandler) checkAll() (databaseStatus, dependencyStatus, dependency
 
 // Health returns detailed health status including all dependencies.
 func (h *HealthHandler) Health(c *gin.Context) {
+	if lifecycle.IsShuttingDown() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "shutting_down", "service": "gpay-remit-api"})
+		return
+	}
 	dbStatus, horizonStatus, redisStatus := h.checkAll()
 
 	overall := "healthy"
@@ -107,6 +112,12 @@ func (h *HealthHandler) Health(c *gin.Context) {
 
 // Ready checks database, Horizon, and Redis — used for Kubernetes readiness probes.
 func (h *HealthHandler) Ready(c *gin.Context) {
+	// Draining: report not ready so the load balancer stops routing here while
+	// in-flight requests finish (#526).
+	if lifecycle.IsShuttingDown() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "shutting_down"})
+		return
+	}
 	dbStatus, horizonStatus, redisStatus := h.checkAll()
 
 	// "unconfigured" is non-fatal for readiness — allow the pod to serve traffic.
