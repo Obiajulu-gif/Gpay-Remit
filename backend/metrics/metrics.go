@@ -188,6 +188,56 @@ var (
 		},
 		[]string{"status", "event"},
 	)
+	// Infrastructure availability: Redis and Horizon reachability, plus DB pool gauges.
+	RedisUp = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "redis_up",
+			Help:      "1 if the most recent Redis ping succeeded, 0 otherwise.",
+		},
+	)
+
+	RedisCommandLatency = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "gpay_remit",
+			Name:      "redis_command_latency_seconds",
+			Help:      "Latency of Redis PING commands in seconds.",
+			Buckets:   prometheus.DefBuckets,
+		},
+	)
+
+	RedisEvictedKeysTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "gpay_remit",
+			Name:      "redis_evicted_keys_total",
+			Help:      "Total number of keys evicted by Redis, sampled from INFO stats.",
+		},
+	)
+
+	StellarHorizonUp = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "stellar_horizon_up",
+			Help:      "1 if the most recent Stellar Horizon probe succeeded, 0 otherwise.",
+		},
+	)
+
+	DBConnectionsInUse = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "db_connections_in_use",
+			Help:      "Number of database connections currently in use.",
+		},
+	)
+
+	DBConnectionsMax = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "gpay_remit",
+			Name:      "db_connections_max",
+			Help:      "Configured maximum number of open database connections.",
+		},
+	)
+
 )
 
 // Background worker metrics (#528). Labels are the worker name, a small fixed set.
@@ -223,6 +273,12 @@ var (
 func init() {
 	prometheus.MustRegister(
 		HTTPRequestsTotal,
+		RedisUp,
+		RedisCommandLatency,
+		RedisEvictedKeysTotal,
+		StellarHorizonUp,
+		DBConnectionsInUse,
+		DBConnectionsMax,
 		HTTPRequestDuration,
 		SystemErrorsTotal,
 		PaymentsTotal,

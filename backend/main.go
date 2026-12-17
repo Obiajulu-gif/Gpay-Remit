@@ -116,6 +116,8 @@ func main() {
 
 	baseCtx, cancelWorkers := context.WithCancel(context.Background())
 	utils.StartRedisStatsCollector(baseCtx, 30*time.Second)
+	utils.StartRedisHealthMonitor(baseCtx, 10*time.Second)
+	utils.StartHorizonMonitor(baseCtx, cfg.StellarHorizonURL, 10*time.Second)
 	var wg sync.WaitGroup
 	middleware.StartIdempotencyCleanupScheduler(baseCtx, &wg, db, time.Hour)
 	workers.StartMonitor(baseCtx, &wg)

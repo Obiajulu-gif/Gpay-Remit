@@ -1304,9 +1304,7 @@ impl PaymentEscrowContract {
             expiry,
         };
 
-        env.storage()
-            .persistent()
-            .set(&KycDataKey::Whitelist(account.clone()), &record);
+        crate::storage::set_persistent_indexed(&env, soroban_sdk::symbol_short!("escrow"), &KycDataKey::Whitelist(account.clone()), &record);
 
         events::emit(
             &env,
@@ -1338,9 +1336,7 @@ impl PaymentEscrowContract {
             expiry: 0,
         };
 
-        env.storage()
-            .persistent()
-            .set(&KycDataKey::Whitelist(account.clone()), &record);
+        crate::storage::set_persistent_indexed(&env, soroban_sdk::symbol_short!("escrow"), &KycDataKey::Whitelist(account.clone()), &record);
 
         events::emit(
             &env,
@@ -1364,9 +1360,7 @@ impl PaymentEscrowContract {
             return Err(Error::Unauthorized);
         }
 
-        env.storage()
-            .persistent()
-            .set(&KycDataKey::TrustedIssuer(issuer.clone()), &true);
+        crate::storage::set_persistent_indexed(&env, soroban_sdk::symbol_short!("escrow"), &KycDataKey::TrustedIssuer(issuer.clone()), &true);
 
         events::emit(
             &env,
@@ -1465,9 +1459,7 @@ impl PaymentEscrowContract {
                             0
                         },
                     };
-                    env.storage()
-                        .persistent()
-                        .set(&KycDataKey::Whitelist(account.clone()), &record);
+                    crate::storage::set_persistent_indexed(&env, soroban_sdk::symbol_short!("escrow"), &KycDataKey::Whitelist(account.clone()), &record);
 
                     events::emit(
                         &env,

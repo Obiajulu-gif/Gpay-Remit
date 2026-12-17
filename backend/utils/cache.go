@@ -259,3 +259,43 @@ func (RedisCache) GetContext(ctx context.Context, key string, dest interface{}) 
 func (RedisCache) SetContext(ctx context.Context, key string, value interface{}, ttl time.Duration) error {
 	return SetCachedContext(ctx, key, value, ttl)
 }
+
+// StartRedisHealthMonitor pings Redis every interval (10s by default), records
+// each round trip in redis_command_latency_seconds and sets redis_up to 1 or 0,
+// so an outage is visible between health-endpoint probes.
+func StartRedisHealthMonitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	go func() {
+		pingRedisForMetrics(ctx)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pingRedisForMetrics(ctx)
+			}
+		}
+	}()
+}
+
+func pingRedisForMetrics(parent context.Context) {
+	if RedisClient == nil {
+		metrics.RedisUp.Set(0)
+		return
+	}
+	pingCtx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err := RedisClient.Ping(pingCtx).Err()
+	metrics.RedisCommandLatency.Observe(time.Since(start).Seconds())
+	if err != nil {
+		metrics.RedisUp.Set(0)
+		return
+	}
+	metrics.RedisUp.Set(1)
+}

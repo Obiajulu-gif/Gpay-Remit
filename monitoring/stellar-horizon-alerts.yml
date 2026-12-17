@@ -1,0 +1,11 @@
+﻿groups:
+  - name: stellar-horizon
+    rules:
+      - alert: StellarHorizonDown
+        expr: gpay_remit_stellar_horizon_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Stellar Horizon has been unreachable for more than 1 minute
+          runbook_url: docs/runbook/stellar_horizon_outage.md

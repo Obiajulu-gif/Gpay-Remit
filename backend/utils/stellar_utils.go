@@ -3,8 +3,11 @@ package utils
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
+	"github.com/Gpay-Remit/gpay-remit/metrics"
 	"github.com/sirupsen/logrus"
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/keypair"
@@ -342,4 +345,50 @@ func (s *StellarClient) GetAccountBalances(ctx context.Context, accountID string
 		})
 	}
 	return balances, nil
+}
+
+// StartHorizonMonitor probes the Horizon root every interval (10s by default)
+// and keeps stellar_horizon_up current, so an outage is visible between health
+// probes. The alert in monitoring/stellar-horizon-alerts.yml fires after 1 minute down.
+func StartHorizonMonitor(ctx context.Context, horizonURL string, interval time.Duration) {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	probe := func() {
+		url := strings.TrimSpace(horizonURL)
+		if url == "" {
+			metrics.StellarHorizonUp.Set(0)
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			metrics.StellarHorizonUp.Set(0)
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			metrics.StellarHorizonUp.Set(0)
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			metrics.StellarHorizonUp.Set(0)
+			return
+		}
+		metrics.StellarHorizonUp.Set(1)
+	}
+	go func() {
+		probe()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				probe()
+			}
+		}
+	}()
 }

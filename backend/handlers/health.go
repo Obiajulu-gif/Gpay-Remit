@@ -186,6 +186,16 @@ func collectPoolMetrics(sqlDB *sql.DB) *dbPoolMetrics {
 }
 
 func (h *HealthHandler) checkHorizon() dependencyStatus {
+	status := h.probeHorizon()
+	if status.Status == "healthy" {
+		metrics.StellarHorizonUp.Set(1)
+	} else {
+		metrics.StellarHorizonUp.Set(0)
+	}
+	return status
+}
+
+func (h *HealthHandler) probeHorizon() dependencyStatus {
 	if h.Cfg == nil || h.Cfg.HorizonURL == "" {
 		return dependencyStatus{Status: "unhealthy", Error: "horizon URL not configured"}
 	}
