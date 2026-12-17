@@ -308,7 +308,11 @@ pub fn rollback(env: &Env, admin: &Address) -> Result<u32, UpgradeError> {
 }
 
 /// Set or update the timelock delay. Admin-only.
-pub fn set_timelock_delay(env: &Env, admin: &Address, delay_seconds: u64) -> Result<(), UpgradeError> {
+pub fn set_timelock_delay(
+    env: &Env,
+    admin: &Address,
+    delay_seconds: u64,
+) -> Result<(), UpgradeError> {
     admin.require_auth();
     env.storage()
         .instance()
@@ -338,10 +342,8 @@ pub fn propose_upgrade(
     storage.set(&UpgradeDataKey::UpgradeReadyTime, &ready_time);
     storage.set(&UpgradeDataKey::UpgradeProposed, &true);
 
-    env.events().publish(
-        (symbol_short!("prop_upg"),),
-        (new_wasm_hash, ready_time),
-    );
+    env.events()
+        .publish((symbol_short!("prop_upg"),), (new_wasm_hash, ready_time));
 
     Ok(ready_time)
 }
