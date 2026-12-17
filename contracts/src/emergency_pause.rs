@@ -506,11 +506,7 @@ pub fn get_pause_state(env: &Env) -> bool {
 }
 
 /// Admin-only pause for one named contract function.
-pub fn pause_function(
-    env: &Env,
-    admin: &Address,
-    fn_name: Symbol,
-) -> Result<(), PauseError> {
+pub fn pause_function(env: &Env, admin: &Address, fn_name: Symbol) -> Result<(), PauseError> {
     admin.require_auth();
     let config: PauseConfig = env
         .storage()
@@ -530,11 +526,7 @@ pub fn pause_function(
 }
 
 /// Admin-only unpause for one named contract function.
-pub fn unpause_function(
-    env: &Env,
-    admin: &Address,
-    fn_name: Symbol,
-) -> Result<(), PauseError> {
+pub fn unpause_function(env: &Env, admin: &Address, fn_name: Symbol) -> Result<(), PauseError> {
     admin.require_auth();
     let config: PauseConfig = env
         .storage()
