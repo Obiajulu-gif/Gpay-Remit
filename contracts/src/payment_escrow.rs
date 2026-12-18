@@ -1,3 +1,4 @@
+use crate::admin_multisig;
 use crate::events::{self, AssetRef, EventData};
 use crate::kyc::{self, KycConfig, KycDataKey, KycRecord, KycStatus};
 use crate::rate_limit::{self, FunctionType};
@@ -110,6 +111,14 @@ pub enum Error {
     NonCompliant = 48,
     /// A guarded function was re-entered while an external call was in flight.
     ReentrantCall = 49,
+    /// The dispute was raised after the escrow's dispute window closed (#534).
+    DisputeWindowClosed = 50,
+    /// Signer set is empty, too large, duplicated, or has an unreachable threshold (#536).
+    InvalidSignerConfig = 51,
+    /// No admin transfer is pending for this address (#532).
+    NoPendingAdminTransfer = 52,
+    /// The admin transfer timelock has not elapsed yet (#532).
+    AdminTimelockNotElapsed = 53,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -502,7 +511,16 @@ pub enum DataKey {
     RecurringCounter,
     CollectedFees,
     FeesByType(FeeType),
+    /// Dispute window in ledgers, counted from escrow creation (#534).
+    DisputeWindowLedgers,
+    /// Registered arbitrators allowed to resolve disputes (#534).
+    Arbitrators,
+    /// Ledger sequence at which escrow `id` was created, for the dispute window.
+    EscrowCreatedLedger(u64),
 }
+
+/// Default dispute window: about one day of ledgers at 5 seconds per ledger.
+pub const DEFAULT_DISPUTE_WINDOW_LEDGERS: u32 = 17_280;
 
 #[contract]
 pub struct PaymentEscrowContract;
@@ -560,6 +578,7 @@ impl PaymentEscrowContract {
         }
 
         env.storage().instance().set(&DataKey::Admin, &admin);
+        admin_multisig::init(&env, &admin);
         env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
         env.storage()
             .instance()
@@ -1662,6 +1681,7 @@ impl PaymentEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(counter), &escrow);
+        env.storage().instance().set(&DataKey::EscrowCreatedLedger(counter), &env.ledger().sequence());
         env.storage()
             .instance()
             .set(&DataKey::EscrowCounter, &counter);
@@ -1790,6 +1810,7 @@ impl PaymentEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(counter), &escrow);
+        env.storage().instance().set(&DataKey::EscrowCreatedLedger(counter), &env.ledger().sequence());
         env.storage()
             .instance()
             .set(&DataKey::EscrowCounter, &counter);
@@ -4318,9 +4339,32 @@ impl PaymentEscrowContract {
             return Err(Error::NotApproved);
         }
 
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        let mut arbitrators = Vec::new(&env);
-        arbitrators.push_back(admin);
+        let window = Self::get_dispute_window(env.clone());
+        if let Some(created) = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::EscrowCreatedLedger(escrow_id))
+        {
+            if env.ledger().sequence() > created.saturating_add(window) {
+                return Err(Error::DisputeWindowClosed);
+            }
+        }
+
+        // Arbitrators are a snapshot of the registry; the admin is the fallback
+        // when no arbitrators are registered (#534).
+        let registered: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Arbitrators)
+            .unwrap_or(Vec::new(&env));
+        let arbitrators = if registered.is_empty() {
+            let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+            let mut fallback = Vec::new(&env);
+            fallback.push_back(admin);
+            fallback
+        } else {
+            registered
+        };
 
         let dispute = Dispute {
             disputer: disputer.clone(),
@@ -4357,6 +4401,17 @@ impl PaymentEscrowContract {
         );
 
         Ok(())
+    }
+
+    /// Opens a dispute with a hash of off-chain evidence and no stated reason.
+    /// Shorthand for `raise_dispute` with `DisputeReason::Other` (#534).
+    pub fn dispute(
+        env: Env,
+        escrow_id: u64,
+        disputer: Address,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::raise_dispute(env, escrow_id, disputer, DisputeReason::Other, reason_hash)
     }
 
     pub fn vote_on_dispute(
@@ -4459,8 +4514,17 @@ impl PaymentEscrowContract {
     ) -> Result<(), Error> {
         caller.require_auth();
 
+        // The admin, or an arbitrator assigned to this dispute, may resolve it (#534).
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        if caller != admin {
+        let stored: Option<Dispute> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Dispute(escrow_id));
+        let is_arbitrator = stored
+            .as_ref()
+            .map(|d| d.arbitrators.iter().any(|a| a == caller))
+            .unwrap_or(false);
+        if caller != admin && !is_arbitrator {
             return Err(Error::Unauthorized);
         }
 
@@ -4470,11 +4534,7 @@ impl PaymentEscrowContract {
             .get(&DataKey::Escrow(escrow_id))
             .ok_or(Error::EscrowNotFound)?;
 
-        let mut dispute: Dispute = env
-            .storage()
-            .instance()
-            .get(&DataKey::Dispute(escrow_id))
-            .ok_or(Error::DisputeNotFound)?;
+        let mut dispute = stored.ok_or(Error::DisputeNotFound)?;
 
         Self::finalize_dispute_internal(&env, &mut escrow, &mut dispute, outcome)
     }
@@ -4516,6 +4576,209 @@ impl PaymentEscrowContract {
             EventData::AdminAction(symbol_short!("disp_res")),
         );
 
+        Ok(())
+    }
+
+    // ── Dispute configuration (#534) ─────────────────────────────────
+
+    pub fn set_dispute_window(env: Env, admin: Address, ledgers: u32) -> Result<(), Error> {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeWindowLedgers, &ledgers);
+        events::emit(
+            &env,
+            symbol_short!("escrow"),
+            symbol_short!("disp_win"),
+            0,
+            &admin,
+            0,
+            symbol_short!("na"),
+            EventData::AdminAction(symbol_short!("disp_win")),
+        );
+        Ok(())
+    }
+
+    pub fn get_dispute_window(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::DisputeWindowLedgers)
+            .unwrap_or(DEFAULT_DISPUTE_WINDOW_LEDGERS)
+    }
+
+    pub fn add_arbitrator(env: Env, admin: Address, arbitrator: Address) -> Result<(), Error> {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        let mut arbitrators: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Arbitrators)
+            .unwrap_or(Vec::new(&env));
+        if !arbitrators.iter().any(|a| a == arbitrator) {
+            arbitrators.push_back(arbitrator.clone());
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Arbitrators, &arbitrators);
+        events::emit(
+            &env,
+            symbol_short!("escrow"),
+            symbol_short!("arb_add"),
+            0,
+            &admin,
+            0,
+            symbol_short!("na"),
+            EventData::AddressAction(symbol_short!("arb_add"), arbitrator),
+        );
+        Ok(())
+    }
+
+    pub fn remove_arbitrator(env: Env, admin: Address, arbitrator: Address) -> Result<(), Error> {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        let current: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Arbitrators)
+            .unwrap_or(Vec::new(&env));
+        let mut kept = Vec::new(&env);
+        for a in current.iter() {
+            if a != arbitrator {
+                kept.push_back(a);
+            }
+        }
+        env.storage().instance().set(&DataKey::Arbitrators, &kept);
+        events::emit(
+            &env,
+            symbol_short!("escrow"),
+            symbol_short!("arb_rem"),
+            0,
+            &admin,
+            0,
+            symbol_short!("na"),
+            EventData::AddressAction(symbol_short!("arb_rem"), arbitrator),
+        );
+        Ok(())
+    }
+
+    pub fn get_arbitrators(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Arbitrators)
+            .unwrap_or(Vec::new(&env))
+    }
+
+    // ── Admin governance: M-of-N signers and timelocked transfer (#532, #536) ──
+
+    /// The current admin, the address single-admin functions compare against.
+    pub fn get_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Admin)
+    }
+
+    pub fn get_admin_signers(env: Env) -> Vec<Address> {
+        admin_multisig::signers(&env)
+    }
+
+    pub fn get_admin_threshold(env: Env) -> u32 {
+        admin_multisig::threshold(&env)
+    }
+
+    /// Replaces the signer set and threshold. `approvers` must meet the
+    /// current threshold (#536).
+    pub fn rotate_signers(
+        env: Env,
+        approvers: Vec<Address>,
+        new_signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<(), Error> {
+        admin_multisig::require_quorum(&env, &approvers, Error::QuorumNotMet)?;
+        admin_multisig::set_config(&env, &new_signers, new_threshold, Error::InvalidSignerConfig)?;
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("rotate"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("rotate")),
+        );
+        Ok(())
+    }
+
+    /// Sets how long a proposed admin must wait before accepting. `approvers`
+    /// must meet the current threshold.
+    pub fn set_admin_timelock(env: Env, approvers: Vec<Address>, seconds: u64) -> Result<(), Error> {
+        admin_multisig::require_quorum(&env, &approvers, Error::QuorumNotMet)?;
+        admin_multisig::set_timelock(&env, seconds);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("tlock"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("tlock")),
+        );
+        Ok(())
+    }
+
+    /// Proposes `new_admin`, who may accept only after the admin timelock.
+    /// Emits `AdminTransferProposed`. `approvers` must meet the threshold.
+    pub fn propose_admin(
+        env: Env,
+        approvers: Vec<Address>,
+        new_admin: Address,
+    ) -> Result<(), Error> {
+        admin_multisig::require_quorum(&env, &approvers, Error::QuorumNotMet)?;
+        admin_multisig::propose(&env, &new_admin);
+        admin_multisig::emit_governance(
+            &env,
+            admin_multisig::proposed_symbol(&env),
+            &approvers.get(0).unwrap(),
+            EventData::AddressAction(symbol_short!("adm_prop"), new_admin),
+        );
+        Ok(())
+    }
+
+    /// Cancels a pending admin transfer. `approvers` must meet the threshold.
+    pub fn cancel_admin_transfer(env: Env, approvers: Vec<Address>) -> Result<(), Error> {
+        admin_multisig::require_quorum(&env, &approvers, Error::QuorumNotMet)?;
+        admin_multisig::clear_pending(&env);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("adm_cncl"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("adm_cncl")),
+        );
+        Ok(())
+    }
+
+    pub fn get_pending_admin(env: Env) -> Option<admin_multisig::PendingAdmin> {
+        admin_multisig::pending(&env)
+    }
+
+    /// Completes an admin transfer. Only the pending admin can call it, and
+    /// only once the timelock has elapsed (#532).
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        new_admin.require_auth();
+        admin_multisig::check_accept(
+            &env,
+            &new_admin,
+            Error::NoPendingAdminTransfer,
+            Error::AdminTimelockNotElapsed,
+        )?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        admin_multisig::clear_pending(&env);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("adm_acc"),
+            &new_admin,
+            EventData::AddressAction(symbol_short!("adm_acc"), new_admin.clone()),
+        );
         Ok(())
     }
 
@@ -7360,6 +7623,134 @@ mod test {
         );
 
         assert_eq!(result, Err(Ok(Error::UnauthorizedCaller)));
+    }
+
+    #[test]
+    fn test_dispute_window_closes_after_configured_ledgers() {
+        let env = Env::default();
+        let (client, admin, sender, _recipient, escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        client.set_dispute_window(&admin, &10);
+        let evidence_hash = BytesN::from_array(&env, &[0u8; 32]);
+
+        env.ledger().with_mut(|li| li.sequence_number += 11);
+        let result = client.try_raise_dispute(
+            &escrow_id,
+            &sender,
+            &DisputeReason::Other,
+            &evidence_hash,
+        );
+        assert_eq!(result, Err(Ok(Error::DisputeWindowClosed)));
+    }
+
+    #[test]
+    fn test_registered_arbitrator_resolves_dispute() {
+        let env = Env::default();
+        let (client, admin, sender, _recipient, escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let arbitrator = Address::generate(&env);
+        client.add_arbitrator(&admin, &arbitrator);
+        assert_eq!(client.get_arbitrators().len(), 1);
+
+        let evidence_hash = BytesN::from_array(&env, &[0u8; 32]);
+        client.raise_dispute(&escrow_id, &sender, &DisputeReason::Fraud, &evidence_hash);
+        client.resolve_dispute(&escrow_id, &arbitrator, &ResolutionOutcome::FavorRecipient);
+
+        let escrow = client.get_escrow(&escrow_id).unwrap();
+        assert_eq!(escrow.status, EscrowStatus::Approved);
+    }
+
+    #[test]
+    fn test_stranger_cannot_resolve_dispute() {
+        let env = Env::default();
+        let (client, _admin, sender, _recipient, escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let stranger = Address::generate(&env);
+        let evidence_hash = BytesN::from_array(&env, &[0u8; 32]);
+        client.raise_dispute(&escrow_id, &sender, &DisputeReason::Fraud, &evidence_hash);
+
+        let result =
+            client.try_resolve_dispute(&escrow_id, &stranger, &ResolutionOutcome::FavorSender);
+        assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    }
+
+    #[test]
+    fn test_admin_transfer_requires_timelock_then_accept() {
+        let env = Env::default();
+        let (client, admin, _sender, _recipient, _escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let new_admin = Address::generate(&env);
+        client.set_admin_timelock(&soroban_sdk::vec![&env, admin.clone()], &100);
+        client.propose_admin(&soroban_sdk::vec![&env, admin.clone()], &new_admin);
+
+        let early = client.try_accept_admin(&new_admin);
+        assert_eq!(early, Err(Ok(Error::AdminTimelockNotElapsed)));
+
+        env.ledger().with_mut(|li| li.timestamp += 100);
+        client.accept_admin(&new_admin);
+        assert_eq!(client.get_admin(), Some(new_admin));
+        assert_eq!(client.get_pending_admin(), None);
+    }
+
+    #[test]
+    fn test_accept_without_proposal_is_rejected() {
+        let env = Env::default();
+        let (client, _admin, _sender, _recipient, _escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let someone = Address::generate(&env);
+        assert_eq!(
+            client.try_accept_admin(&someone),
+            Err(Ok(Error::NoPendingAdminTransfer))
+        );
+    }
+
+    #[test]
+    fn test_rotate_signers_requires_current_threshold() {
+        let env = Env::default();
+        let (client, admin, _sender, _recipient, _escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let c = Address::generate(&env);
+
+        assert_eq!(client.get_admin_threshold(), 1);
+        client.rotate_signers(
+            &soroban_sdk::vec![&env, admin.clone()],
+            &soroban_sdk::vec![&env, a.clone(), b.clone(), c.clone()],
+            &2,
+        );
+        assert_eq!(client.get_admin_threshold(), 2);
+        assert_eq!(client.get_admin_signers().len(), 3);
+
+        // One approver is below the new threshold of 2.
+        let short = client.try_rotate_signers(
+            &soroban_sdk::vec![&env, a.clone()],
+            &soroban_sdk::vec![&env, a.clone()],
+            &1,
+        );
+        assert_eq!(short, Err(Ok(Error::QuorumNotMet)));
+
+        // A non-signer cannot approve.
+        let outsider = Address::generate(&env);
+        let outside = client.try_propose_admin(
+            &soroban_sdk::vec![&env, a.clone(), outsider],
+            &admin,
+        );
+        assert_eq!(outside, Err(Ok(Error::QuorumNotMet)));
+    }
+
+    #[test]
+    fn test_rotate_signers_rejects_unreachable_threshold() {
+        let env = Env::default();
+        let (client, admin, _sender, _recipient, _escrow_id, _token, _token_addr) =
+            setup_escrow_for_dispute(&env);
+        let a = Address::generate(&env);
+        let result = client.try_rotate_signers(
+            &soroban_sdk::vec![&env, admin.clone()],
+            &soroban_sdk::vec![&env, a.clone()],
+            &2,
+        );
+        assert_eq!(result, Err(Ok(Error::InvalidSignerConfig)));
     }
 
     #[test]
