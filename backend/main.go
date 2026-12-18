@@ -221,6 +221,9 @@ func registerRoutes(router *gin.Engine, db, readDB *gorm.DB, cfg *config.Config)
 	router.GET("/graphql", gqlServer.PlaygroundHandler())
 	router.GET("/graphql/ws", gqlServer.SubscriptionHandler())
 
+	// Real-time contract events over WebSocket, resumable by cursor (#535).
+	router.GET("/ws/contract-events", handlers.NewContractEventsHandler(cfg).ServeWS)
+
 	api := router.Group("/api/v1")
 	{
 		emailService := services.NewEmailService(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom, cfg.EmailEnabled).WithDB(db)

@@ -146,6 +146,8 @@ type Config struct {
 	HorizonURL        string
 	ContractID        string
 	EscrowContractID  string
+	// SorobanRPCURL is the Soroban RPC endpoint used for getEvents (#535).
+	SorobanRPCURL string
 	NetworkPassphrase string
 	JWTSecret         string
 	JWTRefreshSecret  string
@@ -350,6 +352,7 @@ func LoadConfig() (*Config, error) {
 		HorizonURL:        horizonURL,
 		ContractID:        os.Getenv("CONTRACT_ID"),
 		EscrowContractID:  os.Getenv("ESCROW_CONTRACT_ID"),
+		SorobanRPCURL:     getEnvOrDefault("SOROBAN_RPC_URL", "https://soroban-testnet.stellar.org"),
 		NetworkPassphrase: networkPassphrase,
 		JWTSecret:         jwtSecret,
 		JWTRefreshSecret:  jwtRefreshSecret,

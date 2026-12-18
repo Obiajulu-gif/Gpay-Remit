@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod admin_multisig;
 pub mod aml;
 pub mod emergency_pause;
 pub mod events;

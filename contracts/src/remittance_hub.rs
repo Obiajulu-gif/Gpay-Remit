@@ -1,3 +1,4 @@
+use crate::admin_multisig;
 use crate::aml::{self, AmlConfig, AmlScreeningResult, AmlStatus};
 use crate::events::{self, AssetRef, EventData};
 use crate::oracle::{self as oracle_mod, CachedRate, OracleConfig};
@@ -60,6 +61,14 @@ pub enum RemittanceError {
     ContractPaused = 32,
     /// Metric type is invalid or unsupported.
     InvalidMetric = 33,
+    /// Signer set is empty, too large, duplicated, or has an unreachable threshold (#536).
+    InvalidSignerConfig = 34,
+    /// The approvers do not meet the current M-of-N threshold (#536).
+    QuorumNotMet = 35,
+    /// No admin transfer is pending for this address (#532).
+    NoPendingAdminTransfer = 36,
+    /// The admin transfer timelock has not elapsed yet (#532).
+    AdminTimelockNotElapsed = 37,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -292,6 +301,7 @@ impl RemittanceHubContract {
         }
 
         crate::storage::set_persistent_indexed(&env, soroban_sdk::symbol_short!("hub"), &DataKey::Admin, &admin);
+        admin_multisig::init(&env, &admin);
 
         let config = OracleConfig {
             primary_oracle,
@@ -458,6 +468,127 @@ impl RemittanceHubContract {
             0,
             symbol_short!("na"),
             EventData::AddressAction(symbol_short!("treasury"), treasury),
+        );
+        Ok(())
+    }
+
+    // ── Admin governance: M-of-N signers and timelocked transfer (#532, #536) ──
+
+    /// The current admin, the address single-admin functions compare against.
+    pub fn get_admin(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Admin)
+    }
+
+    pub fn get_admin_signers(env: Env) -> soroban_sdk::Vec<Address> {
+        admin_multisig::signers(&env)
+    }
+
+    pub fn get_admin_threshold(env: Env) -> u32 {
+        admin_multisig::threshold(&env)
+    }
+
+    /// Replaces the signer set and threshold. `approvers` must meet the
+    /// current threshold (#536).
+    pub fn rotate_signers(
+        env: Env,
+        approvers: soroban_sdk::Vec<Address>,
+        new_signers: soroban_sdk::Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<(), RemittanceError> {
+        admin_multisig::require_quorum(&env, &approvers, RemittanceError::QuorumNotMet)?;
+        admin_multisig::set_config(
+            &env,
+            &new_signers,
+            new_threshold,
+            RemittanceError::InvalidSignerConfig,
+        )?;
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("rotate"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("rotate")),
+        );
+        Ok(())
+    }
+
+    /// Sets how long a proposed admin must wait before accepting. `approvers`
+    /// must meet the current threshold.
+    pub fn set_admin_timelock(
+        env: Env,
+        approvers: soroban_sdk::Vec<Address>,
+        seconds: u64,
+    ) -> Result<(), RemittanceError> {
+        admin_multisig::require_quorum(&env, &approvers, RemittanceError::QuorumNotMet)?;
+        admin_multisig::set_timelock(&env, seconds);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("tlock"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("tlock")),
+        );
+        Ok(())
+    }
+
+    /// Proposes `new_admin`, who may accept only after the admin timelock.
+    /// Emits `AdminTransferProposed`. `approvers` must meet the threshold.
+    pub fn propose_admin(
+        env: Env,
+        approvers: soroban_sdk::Vec<Address>,
+        new_admin: Address,
+    ) -> Result<(), RemittanceError> {
+        admin_multisig::require_quorum(&env, &approvers, RemittanceError::QuorumNotMet)?;
+        admin_multisig::propose(&env, &new_admin);
+        admin_multisig::emit_governance(
+            &env,
+            admin_multisig::proposed_symbol(&env),
+            &approvers.get(0).unwrap(),
+            EventData::AddressAction(symbol_short!("adm_prop"), new_admin),
+        );
+        Ok(())
+    }
+
+    /// Cancels a pending admin transfer. `approvers` must meet the threshold.
+    pub fn cancel_admin_transfer(
+        env: Env,
+        approvers: soroban_sdk::Vec<Address>,
+    ) -> Result<(), RemittanceError> {
+        admin_multisig::require_quorum(&env, &approvers, RemittanceError::QuorumNotMet)?;
+        admin_multisig::clear_pending(&env);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("adm_cncl"),
+            &approvers.get(0).unwrap(),
+            EventData::AdminAction(symbol_short!("adm_cncl")),
+        );
+        Ok(())
+    }
+
+    pub fn get_pending_admin(env: Env) -> Option<admin_multisig::PendingAdmin> {
+        admin_multisig::pending(&env)
+    }
+
+    /// Completes an admin transfer. Only the pending admin can call it, and
+    /// only once the timelock has elapsed (#532).
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), RemittanceError> {
+        new_admin.require_auth();
+        admin_multisig::check_accept(
+            &env,
+            &new_admin,
+            RemittanceError::NoPendingAdminTransfer,
+            RemittanceError::AdminTimelockNotElapsed,
+        )?;
+        crate::storage::set_persistent_indexed(
+            &env,
+            soroban_sdk::symbol_short!("hub"),
+            &DataKey::Admin,
+            &new_admin,
+        );
+        admin_multisig::clear_pending(&env);
+        admin_multisig::emit_governance(
+            &env,
+            symbol_short!("adm_acc"),
+            &new_admin,
+            EventData::AddressAction(symbol_short!("adm_acc"), new_admin.clone()),
         );
         Ok(())
     }
@@ -2962,5 +3093,89 @@ mod test {
         assert_eq!(stored_config.percentage, 300);
         assert_eq!(stored_config.min_fee, 10);
         assert_eq!(stored_config.max_fee, 1000);
+    }
+}
+
+#[cfg(test)]
+mod governance_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::vec;
+
+    fn setup<'a>(env: &'a Env) -> (RemittanceHubContractClient<'a>, Address) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RemittanceHubContract);
+        let client = RemittanceHubContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let primary = Address::generate(env);
+        let secondary = Address::generate(env);
+        client.init_hub(&admin, &primary, &secondary, &300);
+        (client, admin)
+    }
+
+    #[test]
+    fn rotate_signers_enforces_current_threshold() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+
+        assert_eq!(client.get_admin_threshold(), 1);
+        client.rotate_signers(&vec![&env, admin.clone()], &vec![&env, a.clone(), b.clone()], &2);
+        assert_eq!(client.get_admin_threshold(), 2);
+        assert_eq!(client.get_admin_signers().len(), 2);
+
+        let short = client.try_rotate_signers(
+            &vec![&env, a.clone()],
+            &vec![&env, a.clone()],
+            &1,
+        );
+        assert_eq!(short, Err(Ok(RemittanceError::QuorumNotMet)));
+    }
+
+    #[test]
+    fn rotate_signers_rejects_unreachable_threshold() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let a = Address::generate(&env);
+        let result = client.try_rotate_signers(
+            &vec![&env, admin.clone()],
+            &vec![&env, a.clone()],
+            &2,
+        );
+        assert_eq!(result, Err(Ok(RemittanceError::InvalidSignerConfig)));
+    }
+
+    #[test]
+    fn admin_transfer_waits_for_timelock() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let new_admin = Address::generate(&env);
+
+        client.set_admin_timelock(&vec![&env, admin.clone()], &100);
+        client.propose_admin(&vec![&env, admin.clone()], &new_admin);
+        assert_eq!(
+            client.try_accept_admin(&new_admin),
+            Err(Ok(RemittanceError::AdminTimelockNotElapsed))
+        );
+
+        env.ledger().with_mut(|li| li.timestamp += 100);
+        client.accept_admin(&new_admin);
+        assert_eq!(client.get_admin(), Some(new_admin));
+        assert_eq!(client.get_pending_admin(), None);
+    }
+
+    #[test]
+    fn cancelled_transfer_cannot_be_accepted() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let new_admin = Address::generate(&env);
+
+        client.propose_admin(&vec![&env, admin.clone()], &new_admin);
+        client.cancel_admin_transfer(&vec![&env, admin.clone()]);
+        assert_eq!(
+            client.try_accept_admin(&new_admin),
+            Err(Ok(RemittanceError::NoPendingAdminTransfer))
+        );
     }
 }
